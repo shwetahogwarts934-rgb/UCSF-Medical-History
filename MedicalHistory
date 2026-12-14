@@ -1,0 +1,206 @@
+file.remove("mh_map_cache.rds")
+pkgs <- c("data.table", "httr2", "stringr", "data.tree", "rlang")
+need <- pkgs[!pkgs %in% rownames(installed.packages())]
+if (length(need)) install.packages(need)
+library(data.table); library(httr2); library(stringr); library(data.tree)
+
+cache_file  <- "mh_map_cache.rds"
+test_n      <- 50      # 50 = quick test; NA = all conditions
+min_count   <- 2       # only look up conditions appearing at least this many times
+min_match   <- 0.5     # share of words that must appear in the ICD name
+reset_cache <- TRUE    # TRUE = delete old cache (set FALSE after the first good run)
+if (reset_cache && file.exists(cache_file)) file.remove(cache_file)
+
+# 1. LOAD ------------------------------------------------------
+mh <- fread(file.choose(), colClasses = "character")
+mh[, row_id := .I]
+message(nrow(mh), " rows; phases: ", paste(unique(mh$PHASE), collapse = ", "))
+
+# 2. CELL-LEVEL FLAGS ------------------------------------------
+allergy_pat <- "allerg|sensitiv|intoleran|reaction to"
+sub_pat     <- "smok|cigar|\\bppd\\b|packs? per day|tobacco|alcohol|drinks|wine|beer"
+mh[, cell_allergy := grepl(allergy_pat, MHDESC, ignore.case = TRUE)]
+mh[, cell_subst   := grepl(sub_pat,     MHDESC, ignore.case = TRUE)]
+
+# 3. SPLIT EACH CELL INTO SINGLE CONDITIONS --------------------
+txt <- fifelse(is.na(mh$MHDESC), "", mh$MHDESC)
+txt <- gsub("(?i)\\bi n\\b", "in", txt, perl = TRUE)
+sp  <- strsplit(txt, "\\s*[;,.\n]\\s*|\\s+and\\s+|\\s+then\\s+", perl = TRUE)
+sp[lengths(sp) == 0] <- list(NA_character_)
+parts <- data.table(row_id = rep(mh$row_id, lengths(sp)), mh_raw = unlist(sp))
+mh <- merge(parts, mh, by = "row_id", sort = FALSE)
+mh[, onset_year := as.integer(str_extract(mh_raw, "(19|20)\\d{2}"))]
+
+# 4. SYNONYMS (grow this list each round) ----------------------
+syn <- c("htn" = "hypertension", "hld" = "hyperlipidemia", "dm" = "diabetes mellitus",
+         "dm2" = "type 2 diabetes mellitus", "niddm" = "type 2 diabetes mellitus",
+         "non insulin dependent diabetes" = "type 2 diabetes mellitus",
+         "diabetes" = "diabetes mellitus", "gerd" = "gastroesophageal reflux disease",
+         "bph" = "benign prostatic hyperplasia", "cad" = "coronary artery disease",
+         "afib" = "atrial fibrillation", "oa" = "osteoarthritis",
+         "copd" = "chronic obstructive pulmonary disease", "mi" = "myocardial infarction",
+         "cva" = "cerebral infarction", "tia" = "transient ischemic attack",
+         "hypothyroid" = "hypothyroidism", "hyperthyroid" = "hyperthyroidism",
+         "hernia disk" = "herniated disc", "herniated disks" = "herniated disc",
+         "high blood pressure" = "hypertension", "high cholesterol" = "hypercholesterolemia",
+         "ulcers" = "peptic ulcer", "helicobacter pylori" = "helicobacter pylori infection",
+         "prostate ca" = "prostate cancer", "ca" = "cancer")
+
+clean_cond <- function(x) {
+  x <- tolower(trimws(x))
+  x <- str_remove_all(x, "--/--/")
+  x <- str_remove_all(x, "\\(.*?\\)")
+  x <- str_remove_all(x, "\\b(19|20)\\d{2}\\b")
+  x <- str_remove_all(x, "\\b\\d+(\\.\\d+)?\\s*(mg|mcg|g|ml|iu|%)\\b")
+  x <- str_replace_all(x, "[^a-z0-9 ]", " ")
+  stop_words <- c("history","hx","since","diagnosed","onset","both","bilateral","left","right",
+                  "status","post","unknown","cause","treated","treat","taking","daily","went",
+                  "psychiatrist","hospitalized","ago","months","month","years","year","two","three",
+                  "failed","has","been","had","was","he","she","in","of","with","on","the","a","an",
+                  "to","for","by","at","eyes","eye")
+  x <- vapply(strsplit(x, "\\s+"), function(w) paste(w[!w %in% stop_words], collapse = " "), "")
+  x <- str_squish(x)
+  x <- fifelse(x %in% names(syn), unname(syn[x]), x)
+  x[x == "" | grepl("^[0-9 ]+$", x) | nchar(x) < 4] <- NA_character_
+  x
+}
+mh[, cond_clean := clean_cond(mh_raw)]
+
+# 5. CATEGORY FOR EVERYTHING THAT ISN'T A DISEASE --------------
+proc_pat <- "ectomy|otomy|plasty|replacement|surgery|surgeries|resection|removed|removal|stent|bypass|transplant|implant|graft|biopsy|excision|repair|fusion|ostomy|angiogram"
+mh[, med_category := fcase(is.na(cond_clean), "unclassified",
+                           cell_allergy, "allergy",
+                           cell_subst,   "substance_use",
+                           grepl(proc_pat, mh_raw, ignore.case = TRUE), "procedure",
+                           default = "condition")]
+
+# 6. ICD-10-CM LOOKUP (NLM Clinical Tables) --------------------
+base_url <- "https://clinicaltables.nlm.nih.gov/api/icd10cm/v3/search"
+build_url <- function(term, variant) {
+  t <- URLencode(term, reserved = TRUE)
+  switch(variant,
+    plain = paste0(base_url, "?terms=", t, "&maxList=1"),
+    df    = paste0(base_url, "?terms=", t, "&maxList=1&df=code,name"),
+    sf    = paste0(base_url, "?sf=code,name&terms=", t, "&maxList=1&df=code,name"))
+}
+icd_raw <- function(term, variant) {
+  request(build_url(term, variant)) |>
+    req_throttle(rate = 10) |> req_retry(max_tries = 3) |>
+    req_perform() |> resp_body_json()
+}
+
+# self-test: find a request style that actually returns results
+variant <- NA_character_
+for (v in c("plain", "df", "sf")) {
+  res <- tryCatch(icd_raw("hypertension", v), error = \(e) NULL)
+  n   <- if (!is.null(res)) suppressWarnings(as.integer(res[[1]])) else 0L
+  message("request style '", v, "': ", n, " results for 'hypertension'")
+  if (!is.na(n) && n > 0) { variant <- v; break }
+}
+if (is.na(variant)) stop("ICD lookup returned nothing in all 3 styles. Open this in a browser and tell me what you see:\n",
+                         build_url("hypertension", "plain"))
+message("Using request style: ", variant)
+
+icd_call <- function(term) {
+  x <- icd_raw(term, variant)
+  if (is.null(x[[1]]) || x[[1]] == 0 || !length(x[[4]])) return(NULL)
+  list(code = x[[4]][[1]][[1]], name = x[[4]][[1]][[2]])
+}
+match_score <- function(term, name) {
+  w <- unlist(strsplit(term, " ")); w <- w[nchar(w) >= 4]
+  if (!length(w)) return(0)
+  mean(vapply(w, \(z) grepl(substr(z, 1, 6), tolower(name), fixed = TRUE), logical(1)))
+}
+icd_lookup <- function(term) {
+  empty <- data.table(cond_clean = term, icd_code = NA_character_, icd_name = NA_character_, score = NA_real_)
+  tryCatch({
+    h <- icd_call(term)
+    if (is.null(h)) {
+      w <- unlist(strsplit(term, " ")); h <- icd_call(w[which.max(nchar(w))])
+    }
+    if (is.null(h)) return(empty)
+    data.table(cond_clean = term, icd_code = h$code, icd_name = h$name,
+               score = match_score(term, h$name))
+  }, error = \(e) empty)
+}
+
+# only diseases are looked up (ICD-10-CM diagnoses don't cover surgeries)
+freq  <- mh[med_category == "condition", .N, by = cond_clean][N >= min_count][order(-N)]
+cache <- if (file.exists(cache_file)) readRDS(cache_file) else data.table()
+todo  <- if (nrow(cache)) setdiff(freq$cond_clean, cache$cond_clean) else freq$cond_clean
+if (!is.na(test_n)) todo <- head(todo, test_n)
+message(nrow(freq), " unique conditions (>= ", min_count, "x); ", length(todo), " new to look up")
+
+batches <- split(todo, ceiling(seq_along(todo) / 200))
+for (i in seq_along(batches)) {
+  cache <- rbindlist(c(list(cache), lapply(batches[[i]], icd_lookup)), fill = TRUE)
+  saveRDS(cache, cache_file)
+  message("batch ", i, "/", length(batches), " done")
+}
+if (!nrow(cache)) stop("Nothing looked up.")
+cache[!is.na(score) & score < min_match, `:=`(icd_code = NA_character_, icd_name = NA_character_)]
+
+# 7. ICD LEVELS AS CATEGORICAL VARIABLES -----------------------
+chapter <- function(code) {
+  L <- substr(code, 1, 1); n <- suppressWarnings(as.integer(substr(code, 2, 3)))
+  fcase(is.na(code), NA_character_,
+        L %in% c("A","B"), "Infectious diseases",
+        L == "C" | (L == "D" & n <= 49), "Neoplasms",
+        L == "D", "Blood and immune",
+        L == "E", "Endocrine, nutritional, metabolic",
+        L == "F", "Mental and behavioral",
+        L == "G", "Nervous system",
+        L == "H" & n <= 59, "Eye and adnexa",
+        L == "H", "Ear and mastoid",
+        L == "I", "Circulatory system",
+        L == "J", "Respiratory system",
+        L == "K", "Digestive system",
+        L == "L", "Skin",
+        L == "M", "Musculoskeletal",
+        L == "N", "Genitourinary",
+        L %in% c("O","P","Q"), "Pregnancy, perinatal, congenital",
+        L == "R", "Symptoms and signs",
+        L %in% c("S","T"), "Injury and poisoning",
+        default = "Other")
+}
+cache[, `:=`(icd_l1 = chapter(icd_code), icd_l2 = substr(icd_code, 1, 3), icd_l3 = substr(icd_code, 1, 5))]
+mh <- merge(mh, cache, by = "cond_clean", all.x = TRUE, sort = FALSE)
+mh[med_category %in% c("condition", "procedure") & is.na(icd_code),
+   med_category := paste0("unmapped_", med_category)]
+
+# 8. CHECKS ----------------------------------------------------
+message("Rows by category:"); print(mh[, .N, by = med_category][order(-N)])
+message("Top unmapped conditions (add to `syn`, then rerun):")
+print(mh[med_category == "unmapped_condition", .N, by = cond_clean][order(-N)][1:40])
+message("Mappings from this run (do the codes match the text?):")
+sc <- cache[!is.na(icd_code)]
+if (nrow(sc)) print(sc[order(cond_clean), .(cond_clean, icd_code, icd_name, score)], nrows = 100) else
+  message("  No mapped conditions.")
+
+# 9. TREE (printed in full, plus saved) ------------------------
+tt <- unique(mh[!is.na(icd_code) & !is.na(icd_l1), .(icd_l1, icd_l2, icd_l3, icd_name)])
+if (nrow(tt) > 0) {
+  setorder(tt, icd_l1, icd_l2, icd_l3)
+  nm <- tt[, .SD[1], by = icd_l3]; nm <- setNames(nm$icd_name, nm$icd_l3)
+  lines <- character()
+  for (a in unique(tt$icd_l1)) {
+    lines <- c(lines, a)
+    for (b in unique(tt[icd_l1 == a, icd_l2])) {
+      lines <- c(lines, paste0("    ", b))
+      for (cc in unique(tt[icd_l2 == b, icd_l3]))
+        lines <- c(lines, paste0("        ", cc, "  ", nm[cc]))
+    }
+  }
+  message("\n===== ICD-10-CM TREE (chapter > category > subcategory) =====")
+  cat(lines, sep = "\n")                      # full tree in the console, nothing cut off
+  fwrite(tt, "icd_tree.csv")
+  writeLines(lines, "icd_tree.txt")
+  file.edit("icd_tree.txt")
+} else message("No mapped conditions, so there is no tree to build.")
+
+# 10. PER-PATIENT TABLES ---------------------------------------
+chapter_counts <- dcast(unique(mh[!is.na(icd_l1) & med_category == "condition", .(PTID, icd_l1, cond_clean)]),
+                        PTID ~ icd_l1, value.var = "cond_clean", fun.aggregate = uniqueN, fill = 0)
+fwrite(mh,             "MedHistory_mapped.csv")
+fwrite(chapter_counts, "MedHistory_chapter_counts.csv")
+message("Done. Files saved in: ", getwd())
